@@ -105,7 +105,7 @@ class Workflows(unittest.TestCase):
         return self.runs.create({"form": {"model": "m-gpu", "recipes": "3", **form}})["name"]
 
     def test_manifest(self):
-        name = self.create(prompt="line 1\nline {{2}}")
+        name = self.create(prompt="line 1\nline 2")
         w = self.cluster.wfs[name]
         t, s = w["spec"]["templates"][0], w["spec"]
         self.assertEqual(s["synchronization"]["semaphores"], [
@@ -123,6 +123,10 @@ class Workflows(unittest.TestCase):
         self.assertEqual(self.cluster.wfs[self.create(model="m-mini")]["_key"], "mini")
         with self.assertRaisesRegex(ValueError, "no GPU lock is known for model 'other'"):
             self.create(model="other")
+
+    def test_argo_variables_are_refused(self):
+        with self.assertRaisesRegex(ValueError, "Argo reads"):
+            self.create(prompt="use {{unit}}")
 
     def test_second_run_waits_and_then_starts(self):
         a, b = self.create(), self.create()
