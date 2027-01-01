@@ -24,7 +24,8 @@ class Cli(unittest.TestCase):
     def test_defaults(self):
         a = mealie_parser.parse_args([])
         self.assertEqual((a.model, a.recipes, a.gold_sample, a.prompt, a.inject_units, a.store),
-                         ("qwen38-27b", "all", 100, "", True, True))
+                         ("qwen38-27b-no-thinking", "all", 100, "", True, True))
+        self.assertEqual((a.unit_orders, a.shuffle_lines, a.live_prompt), (3, True, False))
 
     def test_negations(self):
         a = mealie_parser.parse_args(["--no-inject-units", "--no-store"])
@@ -33,7 +34,7 @@ class Cli(unittest.TestCase):
 
     def test_invalid(self):
         for argv in (["--recipes", "some"], ["--recipes", "0"], ["--recipes", "none", "--gold-sample", "0"],
-                     ["--gold-batch", "0"], ["--prompt-mode", "replace"], ["--timeout", "1"]):
+                     ["--gold-batch", "0"], ["--unit-orders", "0"], ["--live-prompt", "--prompt", "x"], ["--prompt-mode", "replace"], ["--timeout", "1"]):
             with self.subTest(argv=argv), self.assertRaises(SystemExit):
                 mealie_parser.parse_args(argv)
 
@@ -85,6 +86,12 @@ class OptionSpec(unittest.TestCase):
                     {"recipes": "none", "gold_sample": 0}):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 webui.validate_argv(app.SUITE, webui.build_argv(defaults_form(self.spec) | bad, self.spec))
+
+
+    def test_the_page_cannot_choose_where_the_token_goes(self):
+        self.assertNotIn("mealie_url", self.fields)
+        argv = webui.build_argv(defaults_form(self.spec) | {"mealie_url": "http://evil"}, self.spec)
+        self.assertFalse([a for a in argv if "evil" in a])
 
 
 class Presets(unittest.TestCase):
