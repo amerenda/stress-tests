@@ -7,7 +7,9 @@ confidence scores and the food/unit matching (see engine.py). Two parts, each op
 
   recipes  Mealie's own recipes: all, a random sample, or those with given tags, plus any lines you
            paste (--lines). One request per recipe, like an import. Scored on whether the recipe
-           parses and on Mealie's confidence.
+           parses, on Mealie's confidence, and on rules that compare each result with its line
+           (linecheck.py). The recipes run again with a different order of the unit list, because
+           Mealie's order changes at each restart, and once with shuffled lines.
   gold     Labelled lines from strangetom/ingredient-parser (gold/strangetom.jsonl), sent in
            recipe-sized batches, scored on quantity, unit and food against the labels.
 
@@ -38,7 +40,7 @@ def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="mealie_parser.py", description=__doc__.split("\n\n")[0],
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
     g = p.add_argument_group("model")
-    g.add_argument("--model", default="qwen38-27b", help="model name as Mealie's provider sends it")
+    g.add_argument("--model", default="qwen38-27b-no-thinking", help="model name as Mealie's provider sends it")
     g.add_argument("--base-url", default=ROUTER, help="OpenAI-compatible endpoint (Mealie's provider base URL)")
     g.add_argument("--timeout", type=int, default=300, help="per-request timeout s (Mealie's provider timeout)")
     g.add_argument("--max-retries", type=int, default=0,
@@ -57,6 +59,9 @@ def build_parser() -> argparse.ArgumentParser:
                    help="append Mealie's unit list to the prompt, as Mealie does")
     g.add_argument("--no-inject-units", dest="inject_units", action="store_false", help=argparse.SUPPRESS)
 
+    g.add_argument("--live-prompt", action="store_true",
+                   help="use the prompt and group-wide instructions that Mealie has now (needs MEALIE_TOKEN)")
+
     g = p.add_argument_group("recipes")
     g.add_argument("--recipes", default="all", help="all, a number to sample at random, or none")
     g.add_argument("--tag", action="append", default=[], metavar="SLUG",
@@ -64,6 +69,12 @@ def build_parser() -> argparse.ArgumentParser:
     g.add_argument("--seed", type=int, default=1, help="random seed for the recipe and gold samples")
     g.add_argument("--lines", metavar="TEXT", default="",
                    help="your own ingredient lines, one per line, parsed first as one extra recipe")
+
+    g.add_argument("--unit-orders", type=int, default=3,
+                   help="run the recipes this many times, each with a different order of the unit list")
+    g.add_argument("--shuffle-lines", dest="shuffle_lines", action="store_true", default=True,
+                   help="one more run with the lines of each recipe in a random order")
+    g.add_argument("--no-shuffle-lines", dest="shuffle_lines", action="store_false", help=argparse.SUPPRESS)
 
     g = p.add_argument_group("gold")
     g.add_argument("--gold-sample", type=int, default=100, help="labelled lines to score (0 skips this part)")
@@ -96,6 +107,10 @@ def parse_args(argv=None, parser: argparse.ArgumentParser | None = None) -> argp
     if a.gold_sample < 0 or a.gold_batch < 1:
         p.error("--gold-sample must be 0 or more and --gold-batch at least 1")
     a.lines = [ln.strip() for ln in a.lines.replace("\r\n", "\n").split("\n") if ln.strip()]
+    if not 1 <= a.unit_orders <= 10:
+        p.error("--unit-orders must be 1 to 10")
+    if a.live_prompt and (a.prompt.strip() or a.global_instructions.strip()):
+        p.error("--live-prompt takes the prompt from Mealie: leave --prompt and --global-instructions empty")
     if a.recipes == "none" and a.gold_sample == 0 and not a.lines:
         p.error("nothing to run: --recipes none, --gold-sample 0 and no --lines")
     if a.timeout < 10 or a.warmup_timeout < 0:

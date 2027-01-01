@@ -24,6 +24,11 @@ here does the same in Mealie, as long as the image tag matches the deployed Meal
    For recipes that pass: Mealie's confidence per ingredient, how many of each line's words ended up
    in some field (Mealie's prompt says all text must be accounted for), and how many foods and units
    matched ones that already exist in Mealie.
+
+   Each result is also compared with its line by rules (`linecheck.py`), with no label and no model:
+   *wrong* = the quantity, the unit or the food does not fit the line; *review* = a word or a number
+   was lost or added. The recipes run `--unit-orders` times (default 3), each with a different order
+   of the unit list, because Mealie's order changes at each restart, and once with shuffled lines.
 3. **Gold** (`--gold-sample`, `--gold-batch`): labelled lines from
    [strangetom/ingredient-parser](https://github.com/strangetom/ingredient-parser) (MIT), sent in batches
    like a recipe and scored on quantity (the lower number of a range), unit (same Mealie unit, or the
@@ -45,7 +50,15 @@ FROM results WHERE kind = 'ingredients' ORDER BY started_at DESC;
 
 Without a token it reads the public explore API of `--mealie-group`: public recipes, foods and tags.
 Units then come from Mealie's default unit list. With `MEALIE_TOKEN` (a Mealie API token) it reads
-every recipe and your real units through the full API.
+every recipe, your real units and, with `--live-prompt`, the prompt that Mealie has now. It only reads.
+The web page does not show `--mealie-url`: runs carry the token, so the page must not choose where it goes.
+
+## GPU lock
+
+With `RUN_BACKEND=workflow` the page starts each run as an Argo Workflow (`stresskit/workflows.py`) that
+holds a semaphore on the GPU host of the model (`MODEL_HOSTS`, `GPU_LOCK_NAMESPACE`, `GPU_LOCK_CONFIGMAP`).
+A run waits while other workflows hold the lock. The time limit counts from the start of the pod. The
+default, `RUN_BACKEND=job`, starts Kubernetes Jobs without a lock.
 
 ## Running
 
@@ -65,6 +78,7 @@ docker run --rm -e PGHOST= ... mealie-parser python /stress/mealie_parser.py --r
 |---|---|
 | `mealie_parser.py` | CLI: options and checks (no Mealie import, so the UI can read the options) |
 | `engine.py` | the run: Mealie's parser without a database, the request, scoring, output |
+| `linecheck.py` | the rules that compare a result with its line |
 | `evalstore.py` | writes the result to the model-eval Postgres (same rows as `evallib.store`) |
 | `gold/make_gold.py` | builds `gold/strangetom.jsonl` (1,537 labelled lines) from the pinned dataset; the image build runs it |
 | `webui/` | the suite's `stresskit.webui` UI |

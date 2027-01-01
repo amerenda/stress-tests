@@ -149,6 +149,69 @@ class Ask(unittest.TestCase):
         self.assertTrue(r.ok)
 
 
+class FakeMealie:
+    """Two recipes, as Mealie's API gives them."""
+    authed = True
+    LINES = {"a": ["1 cup flour", "2 eggs", "salt"], "b": ["2 teaspoons maple syrup"]}
+
+    def recipes(self, tags):
+        return [{"slug": s} for s in self.LINES]
+
+    def recipe(self, slug):
+        return {"name": slug.upper(), "recipeIngredient": [{"originalText": t} for t in self.LINES[slug]]}
+
+
+@unittest.skipIf(engine is None, "needs the Mealie image")
+class Passes(unittest.TestCase):
+    ANSWERS = {"1 cup flour": {"quantity": 1, "unit": "cup", "food": "flour"}, "2 eggs": {"quantity": 2, "food": "egg"},
+               "salt": {"food": "salt"}, "2 teaspoons maple syrup": {"quantity": 2, "unit": "tablespoon", "food": "maple syrup"}}
+
+    def run_recipes(self, *argv):
+        seen = []
+
+        def handler(request):
+            body = json.loads(request.content)
+            seen.append(body)
+            lines = json.loads(body["messages"][1]["content"][0]["text"])
+            return httpx.Response(200, json=completion(json.dumps({"ingredients": [self.ANSWERS[x] for x in lines]})))
+
+        from openai import AsyncOpenAI
+        client = AsyncOpenAI(base_url="http://test/v1", api_key="x", max_retries=0,
+                             http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+        args, dm = mealie_parser.parse_args(["--gold-sample", "0", *argv]), matcher()
+        run = engine.Run(args, engine.Out(True))
+        asyncio.run(run.recipes(client, engine.build_prompt(args, dm), dm, engine.build_parser(dm), FakeMealie()))
+        return run, seen
+
+    def test_unit_orders_and_shuffled_lines(self):
+        run, seen = self.run_recipes("--unit-orders", "3")
+        self.assertEqual(len(seen), 8)  # 2 recipes, 3 unit orders and one shuffled pass
+        prompts = [b["messages"][0]["content"] for b in seen]
+        self.assertEqual((len(set(prompts)), prompts[0]), (3, prompts[6]))
+        self.assertEqual(len({"".join(sorted(p)) for p in prompts}), 1)  # the same units, in another order
+        self.assertEqual(len({c["id"] for c in run.cases}), 8)
+        m = run.metrics()
+        self.assertEqual((m["passes_count"], m["recipes_count"], m["lines_checked_count"]), (4, 8, 16))
+
+    def test_wrong_lines_are_reported(self):
+        run, _ = self.run_recipes("--unit-orders", "1", "--no-shuffle-lines")
+        m = run.metrics()
+        self.assertEqual((m["recipes_ok_count"], m["lines_wrong_count"]), (2, 1))
+        self.assertEqual((run.line_checks[0]["input"], run.line_checks[0]["recipe"]), ("2 teaspoons maple syrup", "B"))
+
+    def test_live_prompt(self):
+        mealie = engine.Mealie.__new__(engine.Mealie)
+        mealie.authed = True
+        mealie._get = lambda path: {"globalInstructions": "G", "prompts": [
+            {"name": "other", "content": "x"}, {"name": engine.PROMPT_NAME, "mode": "append", "content": "P"}]}
+        self.assertEqual(mealie.live_prompt(), ("P", "append", "G"))
+        mealie._get = lambda path: {"globalInstructions": None, "prompts": [{"name": engine.PROMPT_NAME, "mode": None, "content": None}]}
+        self.assertEqual(mealie.live_prompt(), ("", "override", ""))
+        mealie.authed = False
+        with self.assertRaises(engine.StageFailure):
+            mealie.live_prompt()
+
+
 @unittest.skipIf(engine is None, "needs the Mealie image")
 class Store(unittest.TestCase):
     def test_rows_match_evallib_columns(self):

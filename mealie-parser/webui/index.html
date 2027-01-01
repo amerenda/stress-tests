@@ -63,7 +63,7 @@ tr.run:hover, tr.run.sel { background: var(--row); }
 .badge { display: inline-block; padding: 1px 7px; border-radius: 10px; font-size: 11.5px; font-weight: 600;
   border: 1px solid currentColor; }
 .s-running, .s-playing, .s-succeeded { color: var(--ok); }
-.s-pending, .s-starting, .s-stopping, .s-init { color: var(--warn); }
+.s-waiting, .s-pending, .s-starting, .s-stopping, .s-init { color: var(--warn); }
 .s-failed, .s-error, .s-stalled { color: var(--bad); }
 .s-done, .s-suspended { color: var(--muted); }
 .kv { display: grid; grid-template-columns: max-content 1fr; gap: 2px 14px; margin: 8px 0; }
@@ -96,7 +96,7 @@ tr.muted td { color: var(--muted); }
     <pre id="preview" class="muted"></pre>
     <div class="row">
       <button class="primary" id="start">Start run</button>
-      <label class="row"><input type="checkbox" id="concurrent"> allow concurrent runs</label>
+      <label class="row" id="l_concurrent"><input type="checkbox" id="concurrent"> allow concurrent runs</label>
     </div>
     <div class="msg" id="formmsg"></div>
   </section>
@@ -156,7 +156,7 @@ function renderForm() {
         <div class="help">JSON list. Default from tofu.</div></div>
       <div class="field"><label for="p_max">max run s</label>
         <input type="number" id="p_max" value="${OPTS.pod.max_run_seconds}">
-        <div class="help">Job activeDeadlineSeconds: the run is killed after this.</div></div>
+        <div class="help">The run is killed after this. The wait for the GPU does not count.</div></div>
     </fieldset>`;
   const b = $("#b_builtin");
   if (b) b.onclick = () => {
@@ -229,7 +229,7 @@ $("#start").onclick = async () => {
   finally { $("#start").disabled = false; }
 };
 
-const badge = s => `<span class="badge s-${esc(s)}">${esc(s)}</span>`;
+const badge = s => `<span class="badge s-${esc(s)}">${esc(s === "waiting" ? "waiting for GPU" : s)}</span>`;
 const when = t => t ? new Date(t).toLocaleString([], {month: "short", day: "numeric", hour: "2-digit", minute: "2-digit"}) : "";
 
 function testLabel(r) {
@@ -245,6 +245,7 @@ function resultText(x) {
   if (x.status && x.status !== "pass") return x.status + (x.failed_stage ? " at " + x.failed_stage : "");
   const m = x.metrics || {}, out = [];
   if (m.recipes_count != null) out.push(`${m.recipes_ok_count}/${m.recipes_count} recipes`);
+  if (m.lines_wrong_count != null) out.push(`${m.lines_wrong_count} wrong lines`);
   if (m.gold_lines_count != null) out.push(`gold ${pct(m.gold_ok_rate)}`);
   return out.join(" · ");
 }
@@ -281,6 +282,7 @@ function summaryBlock(x) {
   const m = x.metrics || {};
   let head = [];
   if (m.recipes_count != null) head.push(`${m.recipes_ok_count}/${m.recipes_count} recipes parsed`);
+  if (m.lines_wrong_count != null) head.push(`${m.lines_wrong_count} wrong lines`);
   if (m.gold_lines_count != null) head.push(`gold ${pct(m.gold_ok_rate)} right`);
   let html = `<div class="big">${esc(head.join(" · ") || x.status)}</div>`;
   if (x.error) html += `<div class="msg err">${esc(x.failed_stage)}: ${esc(x.error)}</div>`;
@@ -290,6 +292,8 @@ function summaryBlock(x) {
     const cat = k.replace(/^(recipes|gold)_fail_/, "").replace(/_count$/, "");
     return `${v} × ${esc(cat)} <span class="muted">(${esc(k.startsWith("gold") ? "gold batches" : "recipes")}: ${esc(FAIL_HELP[cat] || "")})</span>`;
   }).join("<br>")}</dd>`;
+  if (m.lines_checked_count != null) html += `<dt>line checks</dt><dd>${m.lines_checked_count} lines in ${m.passes_count} passes:
+    ${m.lines_wrong_count} with a wrong quantity, unit or food, ${m.lines_review_count} to review (a word or number lost or added)</dd>`;
   if (m.ingredients_count != null) html += `<dt>ingredients</dt><dd>${m.ingredients_count} parsed, Mealie confidence
     ${num(m.ingredient_confidence_rate)} (${m.ingredient_low_confidence_count} below 0.8), all words kept ${pct(m.ingredient_coverage_rate)},
     food matched to Mealie ${pct(m.food_matched_rate)}${m.unit_matched_rate != null ? `, unit matched ${pct(m.unit_matched_rate)}` : ""}</dd>`;
@@ -302,13 +306,23 @@ function summaryBlock(x) {
   return html + `</dl>`;
 }
 
+function wrongBlock(rep) {
+  const rows = (rep.extra || {}).wrong_lines || [];
+  if (!rows.length) return "";
+  return `<h2 style="margin-top:14px">Wrong lines <span class="muted" style="font-weight:400">(${rows.length})</span></h2>
+    <div class="scroll"><table><thead><tr><th>recipe</th><th>line</th><th>wrong</th><th>got (qty · unit · food)</th></tr></thead><tbody>`
+    + rows.map(r => `<tr><td style="white-space:normal">${esc(r.recipe)}</td><td style="white-space:normal">${esc(r.input)}</td>
+      <td style="white-space:normal">${esc(r.wrong.join("; "))}</td>
+      <td style="white-space:normal">${esc(r.quantity)} · ${esc(r.unit)} · ${esc(r.food)}</td></tr>`).join("") + `</tbody></table></div>`;
+}
+
 function recipesBlock(rep) {
   const cases = (rep.cases || []).filter(c => c.group === "recipes");
   if (!cases.length) return "";
   return `<h2 style="margin-top:14px">Recipes</h2>` + cases.map(c => {
     const m = c.metrics || {}, d = c.detail || {};
     const label = c.status === "pass"
-      ? `${m.ingredient_count} lines · confidence ${num(m.avg_confidence_rate)} · ${m.low_confidence_count} low · words kept ${pct(m.coverage_rate)}`
+      ? `${m.ingredient_count} lines · confidence ${num(m.avg_confidence_rate)} · ${m.wrong_lines_count || 0} wrong · ${m.low_confidence_count} low · words kept ${pct(m.coverage_rate)}`
       : c.status === "skip" ? "no ingredients" : `${esc(d.category)}: ${esc(FAIL_HELP[d.category] || d.error)}`;
     const rows = (d.ingredients || []).map(i => `<tr class="${i.confidence < 0.8 || i.coverage < 1 ? "" : "muted"}">
       <td style="white-space:normal">${esc(i.input)}</td><td class="num">${i.quantity ?? ""}</td><td>${esc(i.unit || "")}</td>
@@ -342,7 +356,7 @@ async function loadDetail() {
   try { d = await api("GET", `/api/runs/${name}`); }
   catch (e) { $("#detail").innerHTML = `<div class="msg err">${esc(e.message)}</div>`; return; }
   if (name !== selected) return;
-  const live = d.live || {}, st = live.status, active = ["starting", "pending", "running", "stopping"].includes(d.state);
+  const live = d.live || {}, st = live.status, active = ["waiting", "starting", "pending", "running", "stopping"].includes(d.state);
   const rep = live.report, open = new Set([...document.querySelectorAll("#detail details[open] summary")].map(s => s.textContent));
   let html = `<div class="row" style="justify-content:space-between"><h2 style="margin:0">${esc(d.name)} ${badge(d.state)}</h2>
     <div class="row">
@@ -359,7 +373,7 @@ async function loadDetail() {
     · recipes ok ${st.recipes_ok}, failed ${st.recipes_failed} · gold ${st.gold_ok}/${st.gold_lines} right · ${Math.round(st.t)} s</div>`;
   const x = rep ? SUMMARY(rep) : d.result;
   if (x) html += summaryBlock(x);
-  if (rep) html += recipesBlock(rep) + goldBlock(rep);
+  if (rep) html += wrongBlock(rep) + recipesBlock(rep) + goldBlock(rep);
   if (rep && rep.extra && rep.extra.system_prompt) html += `<details><summary class="muted">System prompt sent</summary>
     <pre>${esc(rep.extra.system_prompt)}</pre></details>`;
   const evs = (live.events || []).map(e => `[${String(Math.round(e.t)).padStart(6)}s] ${e.msg}`);
@@ -399,7 +413,8 @@ const SUMMARY = rep => ({run_id: rep.run_id, status: rep.status, failed_stage: r
 
 (async () => {
   OPTS = await api("GET", "/api/options");
-  $("#ns").textContent = "runs as Jobs in namespace " + OPTS.namespace;
+  $("#ns").textContent = `runs as ${OPTS.backend === "workflow" ? "Argo workflows with the GPU lock" : "Jobs"} in namespace ${OPTS.namespace}`;
+  if (OPTS.queues) $("#l_concurrent").style.display = "none";
   renderForm();
   preview();
   await loadRuns();

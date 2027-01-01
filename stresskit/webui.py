@@ -1,4 +1,5 @@
-"""The web UI side of the contract: a small server that runs a test's CLI as Kubernetes Jobs.
+"""The web UI side of the contract: a small server that runs a test's CLI as Kubernetes Jobs,
+or as Argo Workflows that hold a GPU lock (RUN_BACKEND=workflow, see workflows.py).
 
 A suite describes its test with a `Suite` subclass: the argparse parser (every option becomes a
 form field, so the form and the CLI cannot drift), the script the Job runs, presets, and how to
@@ -17,7 +18,7 @@ status and the report from the pod log, stop, kill/delete, and the JSON API the 
 
 Config comes from the environment (set by tofu): NAMESPACE, RUNNER_IMAGE, UI_DEFAULTS,
 NODE_SELECTOR, TOLERATIONS, RUNNER_RESOURCES, RUNNER_ENV (a JSON list of container env entries,
-valueFrom allowed), JOB_TTL_SECONDS, MAX_RUN_SECONDS.
+valueFrom allowed), JOB_TTL_SECONDS, MAX_RUN_SECONDS, RUN_BACKEND.
 """
 from __future__ import annotations
 
@@ -38,7 +39,7 @@ from .output import read_report
 STOP_FILE = "/podinfo/stop"
 NAME_OK = set("abcdefghijklmnopqrstuvwxyz0123456789-")
 LOG_LIMIT = 64_000_000
-ACTIVE = ("starting", "pending", "running", "stopping")
+ACTIVE = ("waiting", "starting", "pending", "running", "stopping")
 ALWAYS_HIDDEN = {"help", "jsonl", "status_interval", "stop_file"}
 
 
@@ -91,6 +92,10 @@ class Suite:
     def extra_options(self, cfg: "Config") -> dict:
         return {}
 
+    def lock_key(self, args: argparse.Namespace, cfg: "Config") -> str:
+        """Workflow backend: the key of the GPU lock this run needs; ValueError if there is none."""
+        raise NotImplementedError
+
     def route(self, handler: "Handler", method: str, parts: list[str]) -> bool:
         """Extra routes; return True when handled."""
         return False
@@ -107,6 +112,7 @@ class Config:
         self.runner_env = env_json("RUNNER_ENV", [])
         self.ttl = int(os.environ.get("JOB_TTL_SECONDS", str(7 * 86400)))
         self.max_run = int(os.environ.get("MAX_RUN_SECONDS", str(3 * 3600)))
+        self.backend = os.environ.get("RUN_BACKEND", "job")
 
 
 # ---------- options <-> argv ----------
@@ -378,6 +384,10 @@ class Kube:
 
 
 class Runs:
+    """Runs as Jobs. WorkflowRuns (workflows.py) overrides what differs for Argo Workflows."""
+    pod_label = "job-name"   # pod label that holds the run's name
+    queues = False           # True: a second run waits for the lock instead of being refused
+
     def __init__(self, suite: Suite, cfg: Config, kube: Kube):
         self.suite, self.cfg, self.kube = suite, cfg, kube
         ns = cfg.namespace
@@ -389,15 +399,24 @@ class Runs:
         items = self.kube.req("GET", self.pods, params={"labelSelector": self.suite.run_selector}).json()["items"]
         out: dict[str, dict] = {}
         for p in sorted(items, key=lambda p: p["metadata"]["creationTimestamp"]):
-            out[p["metadata"].get("labels", {}).get("job-name", "")] = p
+            out[p["metadata"].get("labels", {}).get(self.pod_label, "")] = p
         return out
 
     def _pod_for(self, name: str) -> dict | None:
-        items = self.kube.req("GET", self.pods, params={"labelSelector": f"job-name={name}"}).json()["items"]
+        items = self.kube.req("GET", self.pods, params={"labelSelector": f"{self.pod_label}={name}"}).json()["items"]
         return max(items, key=lambda p: p["metadata"]["creationTimestamp"]) if items else None
 
     def state(self, job: dict, pod: dict | None) -> tuple[str, str]:
         return run_state(job, pod, self.suite.stop_ann)
+
+    def container(self) -> str:
+        return self.suite.name
+
+    def finished_at(self, job: dict) -> str | None:
+        return job.get("status", {}).get("completionTime")
+
+    def manifest(self, name: str, argv: list[str], pod: dict, form: dict, **kw) -> dict:
+        return job_manifest(self.suite, name, argv, pod, form, self.cfg, **kw)
 
     def _report_from(self, pod: dict) -> dict | None:
         """Runs end with N report parts and a result line saying N: read just those.
@@ -416,7 +435,7 @@ class Runs:
     def _log_lines(self, pod: dict, **params) -> list[str]:
         try:
             r = self.kube.req("GET", f"{self.pods}/{pod['metadata']['name']}/log",
-                              params={"container": self.suite.name, **params})
+                              params={"container": self.container(), **params})
         except KubeError:
             return []
         return r.text.splitlines()
@@ -441,7 +460,7 @@ class Runs:
         return {
             "name": job["metadata"]["name"], "kind": kind,
             "created": job["metadata"]["creationTimestamp"],
-            "finished": job.get("status", {}).get("completionTime"),
+            "finished": self.finished_at(job),
             "state": state, "reason": why,
             "node": (pod or {}).get("spec", {}).get("nodeName"),
             **self.suite.columns(form, kind),
@@ -493,11 +512,10 @@ class Runs:
     def start(self, argv: list[str], form: dict, body: dict, *, prefix: str | None = None,
               script: str | None = None, kind: str = "stress", cli_name: str | None = None) -> dict:
         pod = parse_pod(body.get("pod") or {}, self.cfg)
-        if not body.get("allow_concurrent"):
+        if not self.queues and not body.get("allow_concurrent"):
             self._refuse_if_busy()
         name = self._new_name(prefix or self.suite.name)
-        self.kube.req("POST", self.jobs, json=job_manifest(self.suite, name, argv, pod, form, self.cfg,
-                                                            script=script, kind=kind))
+        self.kube.req("POST", self.jobs, json=self.manifest(name, argv, pod, form, script=script, kind=kind))
         return {"name": name, "command": command_line(self.suite, argv, cli_name)}
 
     def _refuse_if_busy(self) -> None:
@@ -576,6 +594,7 @@ class Handler(BaseHTTPRequestHandler):
                 "pod": {"node_selector": self.cfg.node_selector, "tolerations": self.cfg.tolerations,
                         "max_run_seconds": self.cfg.max_run},
                 "namespace": self.cfg.namespace, "ttl_seconds": self.cfg.ttl,
+                "backend": self.cfg.backend, "queues": self.runs.queues,
                 **self.suite.extra_options(self.cfg)}
 
     def route(self, method: str):
@@ -647,6 +666,9 @@ class Handler(BaseHTTPRequestHandler):
 def serve(suite: Suite, cfg: Config | None = None, runs: Runs | None = None,
           handler: type[Handler] = Handler) -> None:
     cfg = cfg or Config(suite)
+    if runs is None and cfg.backend == "workflow":
+        from .workflows import WorkflowRuns
+        runs = WorkflowRuns(suite, cfg, Kube())
     h = type(f"{suite.name}Handler", (handler,), {"suite": suite, "cfg": cfg,
                                                   "runs": runs or Runs(suite, cfg, Kube()),
                                                   "server_version": f"{suite.name}-ui"})
