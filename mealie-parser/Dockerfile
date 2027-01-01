@@ -1,4 +1,4 @@
-# Web UI + run pods for k3s: the UI (webui/app.py) starts Jobs that run mealie_parser.py --jsonl.
+# Web UI + run pods for k3s: the UI (webui/app.py) starts runs of mealie_parser.py --jsonl.
 # Built on Mealie's own image, so runs use the parser code of the Mealie being tuned: keep the
 # tag in step with dean-tofu k3s/apps/prod/mealie. Build from the repo root:
 #   docker build -f mealie-parser/Dockerfile .
@@ -8,7 +8,8 @@ FROM ghcr.io/mealie-recipes/mealie:v3.30.0@sha256:90f83da6f3ab0a421efc827118a556
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 PYTHONHASHSEED=0 DATA_DIR=/tmp/mealie-data LOG_LEVEL=warning
 WORKDIR /stress
 COPY stresskit/ /stress/stresskit/
-COPY mealie-parser/mealie_parser.py mealie-parser/engine.py mealie-parser/evalstore.py /stress/
+COPY mealie-parser/mealie_parser.py mealie-parser/engine.py mealie-parser/linecheck.py \
+     mealie-parser/evalstore.py /stress/
 # The labelled lines are built from a pinned dataset, not committed: both checksums are checked.
 COPY mealie-parser/gold/make_gold.py /stress/gold/
 RUN curl -fsSL -o /tmp/training.sqlite3 \
