@@ -1,13 +1,17 @@
 #!/usr/bin/env python3
 """mealie-parser web UI, on the shared stresskit web UI library.
 
-Every mealie_parser.py option is a form field (the prompt is a text area), each run is a
-Kubernetes Job running `mealie_parser.py --jsonl`, and the page shows live progress and the
-result: recipes parsed, failure reasons, Mealie's confidence per ingredient and the gold scores.
+Every mealie_parser.py option is a form field (the prompt is a text area), except the Mealie URL:
+runs carry a Mealie token, so the page must not choose where it goes. Each run is an Argo Workflow
+(or a Job) running `mealie_parser.py --jsonl`. It holds the GPU lock of the model's host. The page
+shows live progress and the result: recipes parsed, wrong lines, failure reasons, Mealie's
+confidence per ingredient and the gold scores.
 Runs store their result in the model-eval Postgres through RUNNER_ENV (PGHOST, PGPASSWORD...).
 
 Config (env): stresskit.webui's (NAMESPACE, RUNNER_IMAGE, UI_DEFAULTS, NODE_SELECTOR,
-TOLERATIONS, RUNNER_RESOURCES, RUNNER_ENV, JOB_TTL_SECONDS, MAX_RUN_SECONDS).
+TOLERATIONS, RUNNER_RESOURCES, RUNNER_ENV, JOB_TTL_SECONDS, MAX_RUN_SECONDS, RUN_BACKEND) and
+stresskit.workflows' (GPU_LOCK_*, RUN_SERVICE_ACCOUNT). MODEL_HOSTS: JSON, model or alias -> host,
+which is the key of the GPU lock.
 """
 from __future__ import annotations
 
@@ -26,10 +30,13 @@ from stresskit import webui  # noqa: E402
 PROMPT_FILE = ("services", "openai", "prompts", "recipes", "parse-recipe-ingredients.txt")
 
 PRESETS = [
-    {"group": "Mealie recipes", "name": "Quick check", "values": {"recipes": "3", "gold_sample": 0},
+    {"group": "Mealie recipes", "name": "Quick check", "values": {"recipes": "3", "gold_sample": 0, "unit_orders": 1, "shuffle_lines": False},
      "note": "3 random recipes, nothing else: a fast look at a prompt change (a few minutes)."},
     {"group": "Mealie recipes", "name": "All recipes", "values": {"recipes": "all", "gold_sample": 0},
-     "note": "Every recipe in Mealie (or every one with the tags below), one request each, like re-importing them."},
+     "note": "Every recipe in Mealie (or every one with the tags below), 4 times: 3 orders of the unit list, then shuffled lines. "
+             "About 30 minutes for 40 recipes."},
+    {"group": "Mealie recipes", "name": "Mealie as it is now", "values": {"recipes": "all", "gold_sample": 0, "live_prompt": True},
+     "note": "All recipes with the prompt that Mealie has now. Run it after an update of Mealie or of the model. Empty the prompt field first."},
     {"group": "Labelled lines", "name": "Gold 100", "values": {"recipes": "none", "gold_sample": 100},
      "note": "100 labelled lines in batches of 10, scored on quantity, unit and food."},
     {"group": "Labelled lines", "name": "Gold 300", "values": {"recipes": "none", "gold_sample": 300},
@@ -57,12 +64,18 @@ class MealieParserSuite(webui.Suite):
     script = "/stress/mealie_parser.py"
     cli_name = "mealie_parser.py"
     default_namespace = "model-eval"
-    hidden = {"out", "run_id"}
+    hidden = {"out", "run_id", "mealie_url"}
     presets = PRESETS
     preset_keep = ("model", "base_url", "timeout", "max_retries", "warmup_timeout", "prompt", "prompt_mode",
-                   "global_instructions", "inject_units", "mealie_url", "mealie_group", "label", "store", "tag",
+                   "global_instructions", "inject_units", "mealie_group", "label", "store", "tag",
                    "lines")
     html_dir = HERE
+
+    def lock_key(self, args, cfg):
+        hosts = webui.env_json("MODEL_HOSTS", {})
+        if args.model not in hosts:
+            raise ValueError(f"no GPU lock is known for model {args.model!r}; known: {', '.join(sorted(hosts))}")
+        return hosts[args.model]
 
     def build_parser(self):
         return mealie_parser.build_parser()
@@ -76,7 +89,8 @@ class MealieParserSuite(webui.Suite):
         return {"model": form.get("model"), "recipes": form.get("recipes"), "tags": form.get("tag") or [],
                 "lines": len(lines),
                 "gold_sample": form.get("gold_sample"), "labels": form.get("label") or [],
-                "prompt": f"custom ({form.get('prompt_mode') or 'override'})" if prompt else "built-in"}
+                "prompt": f"custom ({form.get('prompt_mode') or 'override'})" if prompt
+                else "live" if form.get("live_prompt") else "built-in"}
 
     def result_summary(self, rep):
         return {"run_id": rep.get("run_id"), "status": rep.get("status"), "failed_stage": rep.get("failed_stage"),
