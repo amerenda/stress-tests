@@ -19,6 +19,8 @@ from . import webui
 def workflow_manifest(suite: webui.Suite, name: str, argv: list[str], pod: dict, form: dict, cfg: webui.Config,
                       script: str | None = None, kind: str = "stress") -> dict:
     """The Job's manifest, as a Workflow with one step."""
+    if any("{{" in a for a in argv):
+        raise ValueError("Argo reads {{ as a variable: remove it from the text")
     job = webui.job_manifest(suite, name, argv, pod, form, cfg, script=script, kind=kind)
     spec = job["spec"]["template"]["spec"]
     container = {k: v for k, v in spec["containers"][0].items() if k != "name"}  # Argo names it "main"
