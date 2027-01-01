@@ -38,6 +38,8 @@ from mealie.services.parser_services._base import DataMatcher
 from mealie.services.parser_services.openai.parser import OpenAIParser
 from stresskit.output import emit, emit_report, watch_stop_file
 
+import linecheck
+
 PROMPT_NAME = "recipes.parse-recipe-ingredients"
 HERE = Path(__file__).resolve().parent
 GOLD_FILE = HERE / "gold" / "strangetom.jsonl"
@@ -117,6 +119,14 @@ class Mealie:
     def units(self):
         return self._all("/api/units") if self.authed else None
 
+    def live_prompt(self) -> tuple[str, str, str]:
+        """Mealie's current (prompt, mode, group-wide instructions) for ingredients; empty: built in."""
+        if not self.authed:
+            raise StageFailure("--live-prompt needs MEALIE_TOKEN")
+        d = self._get("/api/groups/ai-providers/prompts")
+        mine = next((p for p in d.get("prompts") or [] if p.get("name") == PROMPT_NAME), {})
+        return mine.get("content") or "", mine.get("mode") or "override", d.get("globalInstructions") or ""
+
 
 def seed_units():
     """Mealie's default units, for when the units API needs a token we do not have."""
@@ -155,7 +165,19 @@ def build_parser(dm):
     return parser
 
 
-def build_prompt(args, dm):
+def build_prompt(args, dm, order=0):
+    """The system prompt. Mealie writes its unit list from a set, so the order differs after each
+    restart; `order` picks one order (0: the one of this process)."""
+    prompt = _build_prompt(args, dm)
+    listed = json.dumps(list(set(dm.units_by_alias)), separators=(",", ":"))  # as OpenAIParser._get_prompt
+    if not order or listed not in prompt:
+        return prompt
+    units = sorted(dm.units_by_alias)
+    random.Random(order).shuffle(units)
+    return prompt.replace(listed, json.dumps(units, separators=(",", ":")))
+
+
+def _build_prompt(args, dm):
     svc = OpenAIService.__new__(OpenAIService)
     overrides = {}
     if args.global_instructions:
@@ -341,6 +363,9 @@ class Run:
         self.gold_batches = 0
         self.gold_batch_fail: dict[str, int] = {}
         self.served_by = None
+        self.line_checks: list[dict] = []
+        self.lines_checked = self.lines_review = 0
+        self.passes = 0
 
     def _record(self, r: Reply):
         self.latencies.append(r.latency_ms)
@@ -359,13 +384,30 @@ class Run:
             await self._recipe(client, prompt, dm, parser, "recipe:custom", "your lines", a.lines)
         if summaries:
             out.event(f"recipes: {len(summaries)} (tags: {', '.join(a.tag) or 'any'})")
-        for s in summaries:
-            if self.stop.is_set():
-                return
-            out.progress["current"] = s["slug"]
-            recipe = mealie.recipe(s["slug"])
-            lines = [t for t in (ingredient_text(i) for i in recipe.get("recipeIngredient") or []) if t]
-            await self._recipe(client, prompt, dm, parser, f"recipe:{s['slug']}", recipe.get("name"), lines)
+        passes = [(f"unit order {n + 1}", n, False) for n in range(a.unit_orders)]
+        if a.shuffle_lines:
+            passes.append(("shuffled lines", 0, True))
+        out.progress["total"] = len(summaries) * len(passes) + bool(a.lines)
+        recipes = {}
+        for label, order, shuffled in passes if summaries else []:
+            out.event(f"pass: {label}")
+            self.passes += 1
+            prompt = build_prompt(a, dm, order)
+            for s in summaries:
+                if self.stop.is_set():
+                    return
+                slug = s["slug"]
+                out.progress["current"] = f"{slug} ({label})"
+                if slug not in recipes:
+                    recipe = mealie.recipe(slug)
+                    texts = (ingredient_text(i) for i in recipe.get("recipeIngredient") or [])
+                    recipes[slug] = (recipe.get("name"), [t for t in texts if t])
+                name, lines = recipes[slug]
+                if shuffled:
+                    lines = random.Random(f"{a.seed}:{slug}").sample(lines, len(lines))
+                first = self.passes == 1
+                await self._recipe(client, prompt, dm, parser, f"recipe:{slug}" + ("" if first else f"#{self.passes}"),
+                                   name if first else f"{name} ({label})", lines)
 
     async def _recipe(self, client, prompt, dm, parser, case_id, name, lines):
         """One request for one recipe's lines, like an import, then Mealie's own post-processing."""
@@ -405,11 +447,18 @@ class Run:
             if ing.unit:
                 unit_total += 1
                 unit_hits += int(bool(parsed.ingredient.unit and getattr(parsed.ingredient.unit, "id", None)))
-            rows.append({"input": text, **dump_ing(ing), "confidence": round(conf, 3), "coverage": round(cov, 3)})
+            wrong, review = linecheck.check(text, ing.quantity, ing.unit, ing.food, ing.note, ing.substitutes)
+            self.lines_checked += 1
+            self.lines_review += bool(review and not wrong)
+            rows.append({"input": text, **dump_ing(ing), "confidence": round(conf, 3), "coverage": round(cov, 3),
+                         "wrong": wrong, "review": review})
+            if wrong:
+                self.line_checks.append({"case": case_id, "recipe": name, **rows[-1]})
         m.update(avg_confidence_rate=round(statistics.fmean(confs), 4),
                  low_confidence_count=sum(1 for c in confs if c < LOW_CONFIDENCE),
                  coverage_rate=round(statistics.fmean(covs), 4),
-                 food_matched_count=food_hits, unit_matched_count=unit_hits, unit_parsed_count=unit_total)
+                 food_matched_count=food_hits, unit_matched_count=unit_hits, unit_parsed_count=unit_total,
+                 wrong_lines_count=sum(1 for row in rows if row["wrong"]))
         case["detail"]["ingredients"] = rows
         self.ingredients += list(zip(confs, covs))
         self.food_hits += food_hits
@@ -417,8 +466,8 @@ class Run:
         self.unit_total += unit_total
         out.progress["recipes_ok"] += 1
         out.event(f"ok {slug}: {len(lines)} lines, confidence {m['avg_confidence_rate']:.2f}, "
-                  f"coverage {m['coverage_rate']:.2f}, {m['low_confidence_count']} low, {r.latency_ms / 1000:.0f}s",
-                  case=case_id, ok=True)
+                  f"coverage {m['coverage_rate']:.2f}, {m['low_confidence_count']} low, "
+                  f"{m['wrong_lines_count']} wrong, {r.latency_ms / 1000:.0f}s", case=case_id, ok=True)
         for row in rows:
             if row["confidence"] < LOW_CONFIDENCE or row["coverage"] < 1:
                 out.detail(f"     ? {row['input']!r} -> qty={row['quantity']} unit={row['unit']!r} "
@@ -479,6 +528,8 @@ class Run:
         if recipes:
             ok = sum(1 for c in recipes if c["status"] == "pass")
             m.update(recipes_count=len(recipes), recipes_ok_count=ok, recipes_ok_rate=round(ok / len(recipes), 4))
+            m.update(passes_count=self.passes, lines_checked_count=self.lines_checked,
+                     lines_wrong_count=len(self.line_checks), lines_review_count=self.lines_review)
             for cat, n in self.recipe_fail.items():
                 m[f"recipes_fail_{cat}_count"] = n
             if self.ingredients:
@@ -523,6 +574,8 @@ def summary_lines(args, doc) -> list[str]:
     if "recipes_count" in m:
         lines.append(f"recipes: {m['recipes_ok_count']}/{m['recipes_count']} parsed"
                      + "".join(f", {k[13:-6]} {v}" for k, v in m.items() if k.startswith("recipes_fail_")))
+        lines.append(f"line checks: {m['lines_wrong_count']} wrong, {m['lines_review_count']} to review, "
+                     f"of {m['lines_checked_count']} lines in {m['passes_count']} passes")
         if "ingredients_count" in m:
             lines.append(f"ingredients: {m['ingredients_count']}, confidence {m['ingredient_confidence_rate']:.2f}, "
                          f"{m['ingredient_low_confidence_count']} below {LOW_CONFIDENCE}, coverage "
@@ -544,7 +597,8 @@ async def amain(args, out: Out) -> dict:
     # In a Job the pod name (the Job name plus a suffix) identifies the run.
     run_id = args.run_id or os.environ.get("HOSTNAME") or f"mealie-parser-{uuid.uuid4().hex[:8]}"
     params = {k: getattr(args, k) for k in ("model", "base_url", "prompt", "prompt_mode", "global_instructions",
-                                             "inject_units", "recipes", "tag", "lines", "seed", "gold_sample", "gold_batch",
+                                             "inject_units", "live_prompt", "recipes", "unit_orders", "shuffle_lines",
+                                             "tag", "lines", "seed", "gold_sample", "gold_batch",
                                              "timeout", "max_retries", "mealie_url")}
     params["mealie_source"] = "api" if os.environ.get("MEALIE_TOKEN") else "explore"
     doc = {"schema": "eval-result.v1", "run_id": run_id, "kind": "ingredients", "status": "pass",
@@ -567,6 +621,10 @@ async def amain(args, out: Out) -> dict:
         units = [IngredientUnit.model_validate(u) for u in (raw_units if raw_units is not None else seed_units())]
         dm = build_matcher(foods, units)
         parser = build_parser(dm)
+        if args.live_prompt:
+            args.prompt, args.prompt_mode, args.global_instructions = mealie.live_prompt()
+            doc["params"].update(prompt=args.prompt, prompt_mode=args.prompt_mode,
+                                 global_instructions=args.global_instructions)
         prompt = build_prompt(args, dm)
         doc["extra"].update(system_prompt=prompt, system_prompt_sha256=hashlib.sha256(prompt.encode()).hexdigest(),
                             units_source=units_source, units_count=len(units), foods_count=len(foods))
@@ -593,6 +651,7 @@ async def amain(args, out: Out) -> dict:
         stage = "gold"
         await run.gold_part(client, prompt, dm)
         doc["metrics"].update(run.metrics())
+        doc["extra"]["wrong_lines"] = run.line_checks
     except StageFailure as e:
         doc["status"], doc["failed_stage"], doc["error"] = "fail", stage, str(e)
     except httpx.HTTPError as e:
